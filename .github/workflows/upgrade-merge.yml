@@ -34,6 +34,10 @@ on:
         description: "Build a zip after the merge"
         type: boolean
         default: true
+      kernelsu:
+        description: "Include KernelSU (untick for no built-in root, e.g. to use Magisk)"
+        type: boolean
+        default: true
       selinux:
         description: "SELinux mode"
         type: choice
@@ -45,10 +49,13 @@ on:
         default: true
       oc_big:
         description: "Big cluster max (kHz)"
-        default: "2600000"
+        default: "2496000"
       oc_little:
         description: "Little cluster max (kHz)"
         default: "2054000"
+      oc_gpu:
+        description: "Mali GPU boost clock under load (kHz)"
+        default: "845000"
       source_repo:
         description: "Mint source repository"
         default: "FreshROMs/android_kernel_samsung_exynos9610_mint"
@@ -71,10 +78,12 @@ env:
   ADOPT_IN: ${{ inputs.adopt || '' }}
   KEEP_GOING: ${{ inputs.keep_going && 'true' || 'false' }}
   DO_BUILD: ${{ inputs.build && 'true' || 'false' }}
+  KSU: ${{ inputs.kernelsu && 'true' || 'false' }}
   SELINUX: ${{ inputs.selinux || 'enforcing' }}
   OC: ${{ inputs.oc && 'true' || 'false' }}
   OC_BIG: ${{ inputs.oc_big || '2600000' }}
   OC_LITTLE: ${{ inputs.oc_little || '2054000' }}
+  OC_GPU: ${{ inputs.oc_gpu || '845000' }}
   SRC_REPO: ${{ inputs.source_repo || 'FreshROMs/android_kernel_samsung_exynos9610_mint' }}
   SRC_REF: ${{ inputs.source_ref || 'android-14.0' }}
   BASE_TAG: ${{ inputs.base_tag || '' }}
@@ -525,6 +534,33 @@ jobs:
           open(path, "w", encoding="utf-8").write(src[:pos] + patch + src[pos:])
           print("OC patch applied: little=%d big=%d" % (little, big))
           PY
+          python3 - "$OC_GPU" <<'PY'
+          import os, re, sys
+          want = int(sys.argv[1])
+          path = "arch/arm64/boot/dts/exynos/exynos9610.dts"
+          src = open(path, encoding="utf-8").read()
+          table = re.search(r"gpu_dvfs_table\s*=\s*<(.*?)>\s*;", src, re.S)
+          if not table:
+              sys.exit("ERROR: gpu_dvfs_table not found - source layout differs")
+          cols = re.search(r"gpu_dvfs_table_size\s*=\s*<\s*\d+\s+(\d+)\s*>", src)
+          if not cols:
+              sys.exit("ERROR: gpu_dvfs_table_size not found")
+          cells = re.sub(r"/\*.*?\*/", "", table.group(1), flags=re.S).split()
+          clocks = [int(c) for c in cells[::int(cols.group(1))]]
+          steps = [c for c in clocks if c <= want]
+          if not steps:
+              sys.exit("ERROR: %d is below the lowest GPU step %d" % (want, min(clocks)))
+          clock = max(steps)
+          # interactive_info = <highspeed_clock highspeed_load highspeed_delay>
+          src, n = re.subn(r"(interactive_info\s*=\s*<\s*)\d+", lambda m: m.group(1) + str(clock), src)
+          if n != 1:
+              sys.exit("ERROR: expected one interactive_info, found %d" % n)
+          open(path, "w", encoding="utf-8").write(src)
+          msg = "GPU boost: requested %d kHz, highspeed clock set to %d kHz" % (want, clock)
+          print(msg)
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as f:
+              f.write(msg + "\n")
+          PY
 
       - name: Build kernel
         if: ${{ env.DO_BUILD == 'true' }}
@@ -537,10 +573,19 @@ jobs:
             grep -n -- '-k -j' build.sh | head -3
           fi
           chmod +x build.sh
-          flags="-d a50 -v aosp -a 12 -k -c"
+          flags="-d a50 -v aosp -a 12 -c"
+          # build.sh merges mint_root-kernelsu.config with -k, and mint_root-none.config without it
+          if [ "$KSU" = "true" ]; then flags="$flags -k"; fi
           if [ "$SELINUX" = "permissive" ]; then flags="$flags -p"; fi
           echo "build.sh $flags"
           ./build.sh $flags 2>&1 | tee build.log
+          # make sure the final .config matches the KernelSU choice
+          if [ "$KSU" = "true" ]; then
+            grep -q '^CONFIG_KSU=y' .config || { echo "ERROR: KernelSU requested but CONFIG_KSU is not enabled"; exit 1; }
+          elif grep -q '^CONFIG_KSU=y' .config; then
+            echo "ERROR: KernelSU disabled but CONFIG_KSU is still enabled"; exit 1
+          fi
+          echo "KernelSU included: $KSU" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Summarize compile errors
         if: ${{ always() && env.DO_BUILD == 'true' }}
@@ -565,7 +610,7 @@ jobs:
         if: ${{ env.DO_BUILD == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: Re-Mint-${{ env.TARGET }}-${{ env.SELINUX }}
+          name: Re-Mint-${{ env.TARGET }}-${{ env.SELINUX }}-${{ env.KSU == 'true' && 'KSU' || 'noKSU' }}
           path: kernel/out/*.zip
           if-no-files-found: error
 
