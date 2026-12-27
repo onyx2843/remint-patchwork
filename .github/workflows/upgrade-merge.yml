@@ -577,6 +577,47 @@ jobs:
               f.write(msg + "\n")
           PY
 
+      - name: Touch booster patch
+        if: ${{ env.DO_BUILD == 'true' }}
+        working-directory: kernel
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          path = "drivers/input/input.c"
+          src = open(path, encoding="utf-8").read()
+          if "REMINT_TOUCH" in src:
+              print("touch booster already applied"); sys.exit(0)
+          P = "dt_infor->param_tables[i]."
+          rules = [
+              ("Big cluster (Cortex-A73) minimum boost: 1.66 GHz", "cpu_freq", 1664000, True),
+              ("Little cluster (Cortex-A53) minimum boost: 1.25 GHz", "kfc_freq", 1248000, True),
+              ("Boost touch swipe window to 250ms", "head_time", 250, True),
+              ("Fix gesture release latency: guarantee 200ms tail boost upon lifting finger", "tail_time", 200, False),
+              ("Boost LPDDR4x Memory Bus to 1.01 GHz on touch", "mif_freq", 1014000, False),
+              ("Boost Internal AXI Bus to 546 MHz on touch", "int_freq", 546000, False),
+          ]
+          t = "\t" * 4
+          block = t + "/* REMINT_TOUCH */\n"
+          for note, field, val, nonzero in rules:
+              guard = "%s%s > 0 && " % (P, field) if nonzero else ""
+              block += "%s/* %s */\n" % (t, note)
+              block += "%sif (%s%s%s < %d)\n" % (t, guard, P, field, val)
+              block += "%s\t%s%s = %d;\n" % (t, P, field, val)
+          # an earlier 1.53 GHz block is replaced; otherwise insert after the device tree values are read
+          old = re.compile(r"[ \t]*/\* Big cluster \(Cortex-A73\) minimum boost: 1\.53 GHz \*/.*?head_time = 130;[ \t]*\n", re.S)
+          src, n = old.subn(lambda m: block, src)
+          if n:
+              mode = "replaced old block"
+          else:
+              anchor = re.compile(r'printk\("Failed to get \[%d\] param table property\\n", i\);\s*\}[ \t]*\n')
+              src, n = anchor.subn(lambda m: m.group(0) + "\n" + block, src)
+              mode = "inserted new block"
+          if n != 1:
+              sys.exit("ERROR: touch booster: expected one match in %s, found %d" % (path, n))
+          open(path, "w", encoding="utf-8").write(src)
+          print("touch booster " + mode)
+          PY
+
       - name: Build kernel
         if: ${{ env.DO_BUILD == 'true' }}
         working-directory: kernel
